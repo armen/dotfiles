@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# Bring the tmux sessions of another machine into this tmux, one local session each.
+#
+# Usage: tmux-remote [host]
+#   host   the machine, as ssh knows it. With no host, the machine of the remote
+#          session you are in.
+#
+# tmux cannot list the sessions of another server. So each session over there gets
+# a session here that holds one pane, and that pane runs ssh into the tmux of the
+# machine. The list of C-Space then shows them beside the sessions of this machine.
+#
+# A run for a machine that has sessions here already brings the two in line: a
+# session that is new over there gets one here, a session that is gone loses its
+# one, and a pane whose connection dropped connects again. A machine with no
+# session gets one with the name of the machine.
+#
+# Every ssh of a machine shares one connection, so the machine asks for a password
+# one time. Run this where you can type it: M-Space opens it in a popup.
+
+set -euo pipefail
+
+usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
+die() { printf 'Error: %s\n' "$*" >&2; exit 1; }
+
+case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+[[ $# -le 1 ]] || die "one machine at a time. Run tmux-remote -h."
+[[ -n "${TMUX:-}" ]] || die "run this inside tmux, which is where the sessions go."
+
+# A popup tells its command nothing of the client and the session it opened over, so
+# the key leaves both in an option and this takes them. A run from the shell of a
+# pane finds no such note, and there tmux knows the pane.
+CLIENT=$(tmux show-options -gqv @remote_client)
+FROM=$(tmux show-options -gqv @remote_from)
+tmux set-option -gu @remote_client \; set-option -gu @remote_from
+[[ -n "$CLIENT" ]] || CLIENT=$(tmux display-message -p '#{client_name}')
+[[ -n "$FROM" ]] || FROM=$(tmux display-message -p '#{session_id}')
+
+HOST="${1:-$(tmux show-options -qv -t "$FROM" @remote_host)}"
+[[ -n "$HOST" ]] ||
+    die "name a machine: tmux-remote <host>. The session you are in belongs to no machine."
+
+SSH=(ssh -o ControlMaster=auto -o "ControlPath=$HOME/.ssh/tmux-remote-%C" -o ControlPersist=10m)
+
+# A machine that runs no tmux has no session to name, and that is no failure of ssh.
+remote=$("${SSH[@]}" "$HOST" "tmux list-sessions -F '#{session_name}' 2> /dev/null; true") ||
+    die "ssh did not reach $HOST, so its sessions stay unknown."
+[[ -n "$remote" ]] || remote="$HOST"
+mapfile -t REMOTE <<< "$remote"
+
+# The options name the wrappers of a machine, because tmux changes a dot and a colon
+# in the name of a session, and you can rename one.
+declare -A WRAPPER=()
+while IFS=$'\t' read -r id host name; do
+    if [[ "$host" == "$HOST" && -n "$name" ]]; then WRAPPER[$name]="$id"; fi
+done < <(tmux list-sessions -F '#{session_id}	#{@remote_host}	#{@remote_session}')
+
+# The words go to tmux as they are and no shell of this machine reads them, so the
+# name of a session needs quotes for the shell of the other machine alone. -A
+# attaches to the session, and makes it for the machine that has none.
+attach_words() { # session
+    ATTACH=("${SSH[@]}" -q -tt "$HOST" "tmux -u new-session -A -s $(printf '%q' "$1")")
+}
+
+# The pane runs the tmux of the other machine, and that tmux gets every key: this
+# one keeps C-b as its prefix and the keys of the off table. A pane that ends stays,
+# so a dropped connection shows and the next run brings it back.
+dress() { # id session
+    tmux set-option -t "$1" prefix C-b \; set-option -t "$1" key-table off \; \
+        set-option -t "$1" status off \; set-option -t "$1" @remote_host "$HOST" \; \
+        set-option -t "$1" @remote_session "$2" \; \
+        set-option -w -t "$1:" remain-on-exit on
+}
+
+# A session made behind the screen is 80x24 until you look at it, and its client
+# over there would shrink the session for whoever looks at it from elsewhere.
+read -r WIDTH HEIGHT < <(tmux display-message -p -c "$CLIENT" '#{client_width} #{client_height}')
+
+added=0; again=0; removed=0
+for name in "${REMOTE[@]}"; do
+    attach_words "$name"
+    id="${WRAPPER[$name]:-}"
+    if [[ -n "$id" ]]; then
+        if [[ "$(tmux display-message -p -t "$id:" '#{pane_dead}')" == 1 ]]; then
+            tmux respawn-pane -k -t "$id:" "${ATTACH[@]}"
+            again=$((again + 1))
+        fi
+        continue
+    fi
+    local_name="$HOST/$name"; local_name="${local_name//[.:]/_}"
+    if tmux has-session -t "=$local_name" 2> /dev/null; then
+        # tmux-session restore gives a wrapper back as a plain session: one pane with
+        # the ssh typed in it. A session that holds more is your work, and stays.
+        [[ "$(tmux list-panes -s -t "=$local_name:" | wc -l)" -eq 1 ]] ||
+            die "the session $local_name is in the way, and it holds more than one pane. Rename it and run this again."
+        id=$(tmux display-message -p -t "=$local_name:" '#{session_id}')
+        tmux respawn-pane -k -t "$id:" "${ATTACH[@]}"
+    else
+        id=$(tmux new-session -d -P -F '#{session_id}' -s "$local_name" -n "$name" \
+            -x "$WIDTH" -y "$HEIGHT" "${ATTACH[@]}")
+    fi
+    dress "$id" "$name"
+    WRAPPER[$name]="$id"
+    added=$((added + 1))
+done
+
+# A run lands you on the machine, unless you are on a session of it that stays.
+land="${WRAPPER[$HOST]:-${WRAPPER[${REMOTE[0]}]}}"
+for name in "${REMOTE[@]}"; do
+    if [[ "${WRAPPER[$name]}" == "$FROM" ]]; then land=; break; fi
+done
+[[ -z "$land" ]] || tmux switch-client -c "$CLIENT" -t "$land"
+
+# The switch comes first: tmux detaches a client whose session ends.
+declare -A ALIVE=()
+for name in "${REMOTE[@]}"; do ALIVE[$name]=1; done
+for name in "${!WRAPPER[@]}"; do
+    [[ -z "${ALIVE[$name]:-}" ]] || continue
+    tmux kill-session -t "${WRAPPER[$name]}"
+    removed=$((removed + 1))
+done
+
+tmux display-message -c "$CLIENT" "$HOST: ${#REMOTE[@]} sessions, $added new, $again connected again, $removed gone"
